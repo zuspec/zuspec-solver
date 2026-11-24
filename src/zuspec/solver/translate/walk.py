@@ -43,8 +43,8 @@ solver's ``expr_cast``, whose sizing is the LRM's assignment-like context; a
 cast to ``bool`` is ``x != 0``. ``ConstraintDist`` lowers to the native ``add_dist``
 (weighted value distribution). ``ConstraintSoft`` lowers to the native
 ``add_soft_constraint``: the solver relaxes (drops) a soft only when it conflicts
-with the hard system, never violating a hard constraint; softs are assigned
-increasing priority in declaration order so earlier softs are dropped last.
+with the hard system, never violating a hard constraint; on a conflict between
+softs the lower ``rank`` (on a tie, the earlier one) is dropped first.
 ``ConstraintForeach`` (``foreach (arr[i]) { body }``) is unrolled over the rand
 array's elements -- each element is its own solver var (the problem's ``arrays``
 map records base slot -> element slots), and every ``arr[<const>]`` subscript
@@ -65,6 +65,7 @@ from zuspec.ir.core import expr as E
 from zuspec.ir.core import constraint as C
 from zuspec.ir.core import scenario as SC
 from zuspec.ir.core.expr_phase2 import ExprIfExp as _IfExpP2
+from zuspec.ir.core.expr_phase2 import ExprList as _ListP2
 
 from .errors import TranslateError
 
@@ -104,9 +105,17 @@ _UNOP: Dict[E.UnaryOp, int] = {
 
 # dv-solve BIN_* used directly (kept in sync with dv_solve.problem).
 _BIN_LT, _BIN_GT, _BIN_AND, _BIN_OR = 12, 14, 16, 17
+# dv-solve's bitwise OR (a reduction's fold) and its VAR_STATE kind.
+_BIN_BOR, _VAR_STATE, _VAR_RAND = 6, 3, 0
 
 
 _ZERO = E.ExprConstant(value=0)
+# Soft ranks that keep distinct dv-solve priorities (a u32: rank in the high
+# bits, a tie-break among equal ranks in the low 8).
+_SOFT_RANKS = 1 << 16
+
+#: Clauses a consequent's disjunction of conjunctions may distribute into.
+_MAX_CNF_CLAUSES = 64
 
 
 def _is_value(e) -> bool:
@@ -258,10 +267,20 @@ class ProblemTranslator:
         self._slot_to_vid = {}
         self._var_by_id = {}
         # Soft constraints are relaxed lowest-preference-first. dv-solve drops the
-        # assumption with the *highest* priority value first, so to honour PSS's
-        # "an earlier soft has higher priority" we assign increasing priority values
-        # in declaration order: the first soft (priority 0) is dropped last.
-        self._soft_priority = 0
+        # assumption with the *highest* priority value first, so the soft that
+        # PSS ranks highest (``ConstraintSoft.rank``; on a tie, the later one in
+        # the list) gets the lowest priority value and is dropped last. The value
+        # follows the rank itself, not its place in this problem: a cone solve
+        # composes one blob per constraint (be-bc activation ``blob``), so softs
+        # compiled apart must still compare. Only top-level softs are ranked;
+        # one nested in another constraint is refused.
+        softs = [c for c in problem.constraints if isinstance(c, C.ConstraintSoft)]
+        self._soft_priority = {}
+        for i, c in enumerate(softs):
+            later_ties = sum(1 for d in softs[i + 1:] if d.rank == c.rank)
+            self._soft_priority[id(c)] = (
+                (_SOFT_RANKS - 1 - min(max(c.rank, 0), _SOFT_RANKS - 1)) << 8
+                | min(later_ties, 255))
         # array field slot -> ordered element object slots (for foreach / subscript).
         self._arrays = {int(base): list(elems)
                         for base, elems in (problem.arrays or {}).items()}
@@ -270,6 +289,23 @@ class ProblemTranslator:
             self._sink.add_var(v.var_id, v.width or 32, bool(v.signed), lo, hi)
             self._slot_to_vid[slot_of(v)] = v.var_id
             self._var_by_id[v.var_id] = v
+        # A collection the constraints read: object slot -> array id. With
+        # arrays the problem is solved by dv-solve's handle, which takes the
+        # input scalars as state vars. A `rand list`'s elements are solved
+        # (F6.10e); its length is still the list's own.
+        self._slot_to_array = {}
+        for a in getattr(problem, "input_arrays", None) or []:
+            self._sink.add_array(a.array_id, a.width or 32, bool(a.signed),
+                                 _VAR_RAND if getattr(a, "rand", False) else _VAR_STATE)
+            self._slot_to_array[a.slot] = a.array_id
+        if self._slot_to_array:
+            for v in problem.vars:
+                if getattr(v, "input", False):
+                    self._sink.set_var_kind(v.var_id, _VAR_STATE)
+        # The next free loop level of a reduction (`x in l`) or foreach.
+        self._level = 0
+        # A foreach index over an array -> its loop level.
+        self._loop_vars = {}
         # Auxiliary selector vars (for cross-variable range disjunction) are declared
         # with var_ids beyond every problem var so they never collide and are never
         # written back (writeback covers only problem.vars slots).
@@ -293,6 +329,11 @@ class ProblemTranslator:
         if _is_or(expr):
             disjuncts = self._disjuncts(expr)
             if self._needs_selector_disjunction(disjuncts):
+                if self._loop_vars:
+                    # One selector var cannot choose per element.
+                    raise TranslateError(
+                        "a disjunction of ranges inside a foreach over a list "
+                        "is not supported yet")
                 self._add_selector_disjunction(disjuncts)
                 return
         self._sink.add_constraint(self._expr(expr))
@@ -320,6 +361,9 @@ class ProblemTranslator:
             return sp.expr_const(pattern, is_signed=signed, width=w)
         if isinstance(e, E.ExprRefField):
             # e.index is the object field slot; map it to the solver var_id.
+            if e.index in self._slot_to_array:
+                raise TranslateError(
+                    "a list is read in a constraint other than by `in` or size()")
             if e.index not in self._slot_to_vid:
                 raise TranslateError(
                     "constraint references field slot %d, which is not a declared "
@@ -343,7 +387,13 @@ class ProblemTranslator:
             return self._compare(e)
         if isinstance(e, E.ExprIn):
             return self._in(e)
+        if isinstance(e, E.ExprRefLocal) and e.name in self._loop_vars:
+            return sp.expr_loop_index(self._loop_vars[e.name])
         if isinstance(e, E.ExprSubscript):
+            aid = self._array_of(e.value)
+            if aid is not None:
+                # `l[i]` of a list: the element at that index, read or solved.
+                return sp.expr_elem(aid, self._expr(e.slice))
             # A constant-index array access -> the element's own solver var.
             return self._expr(self._resolve_subscript(e.value, e.slice))
         if isinstance(e, (E.ExprIfExp, _IfExpP2)):
@@ -354,6 +404,10 @@ class ProblemTranslator:
                                self._expr(e.orelse))
         if isinstance(e, E.ExprCast):
             return self._cast(e)
+        if (isinstance(e, E.ExprCall) and not e.args and isinstance(e.func, E.ExprAttribute)
+                and e.func.attr == "size" and self._array_of(e.func.value) is not None):
+            # `l.size()`: the input array's length, a 32-bit signed int.
+            return sp.expr_array_size(self._array_of(e.func.value))
         if _through_comp(e):
             raise TranslateError(
                 "a constraint reading a component attribute (comp.%s) is not "
@@ -378,6 +432,14 @@ class ProblemTranslator:
 
     def _binary(self, op: E.BinOp, lhs: E.Expr, rhs: E.Expr) -> int:
         sp = self._sink
+        if (op is E.BinOp.Exp and isinstance(lhs, E.ExprConstant)
+                and isinstance(rhs, E.ExprConstant)
+                and isinstance(lhs.value, int) and isinstance(rhs.value, int)
+                and rhs.value >= 0):
+            # a constant power, such as addr_claim_s's `64'd2**k` alignments
+            return self._expr(E.ExprConstant(value=lhs.value ** rhs.value,
+                                             width=lhs.width,
+                                             signed=lhs.signed))
         if op not in _BINOP:
             raise TranslateError("unsupported binary op %s" % op.name)
         return sp.expr_binary(_BINOP[op], self._expr(lhs), self._expr(rhs))
@@ -399,6 +461,18 @@ class ProblemTranslator:
         # that includes a true range -> the native EXPR_IN_RANGES primitive (OR of
         # expr_in_range / expr_in_set are NOT enforced, so we do not use them here).
         val = self._expr(e.value)
+        aid = self._array_of(e.container)
+        if aid is not None:
+            # `x in l`: x equals some element (SV `inside {arr}`); an empty
+            # list holds no value, so the constraint fails.
+            level = self._level
+            self._level += 1
+            try:
+                elem = self._sink.expr_elem(aid, self._sink.expr_loop_index(level))
+                eq = self._sink.expr_binary(_BINOP[E.BinOp.Eq], val, elem)
+            finally:
+                self._level -= 1
+            return self._sink.expr_reduce(_BIN_BOR, aid, level, eq)
         ranges = self._ranges(e.container)
         if not ranges:
             raise TranslateError("empty membership set in a constraint")
@@ -421,11 +495,20 @@ class ProblemTranslator:
             pairs.append((lo_ref, lo_ref if hi is None else self._expr(hi)))
         return self._sink.expr_in_ranges(val, pairs)
 
+    def _array_of(self, e: E.Expr):
+        """The array id of the input collection *e* names, or None."""
+        if isinstance(e, E.ExprRefField) and isinstance(e.base, E.TypeExprRefSelf):
+            return self._slot_to_array.get(e.index)
+        return None
+
     def _ranges(self, container: E.Expr):
         if isinstance(container, E.ExprRange):
             return [(container.lower, container.upper)]
         if isinstance(container, E.ExprRangeList):
             return [(r.lower, r.upper) for r in container.ranges]
+        if isinstance(container, _ListP2):
+            # `x in {a - 1, a, a + 1}`: a set of expressions, each one value.
+            return [(v, None) for v in container.elts]
         raise TranslateError(
             "unsupported membership container %s (want ExprRange/ExprRangeList)"
             % type(container).__name__)
@@ -720,6 +803,10 @@ class ProblemTranslator:
         """
         if not isinstance(con.array, E.ExprRefField):
             raise TranslateError("foreach array must be a field reference")
+        aid = self._array_of(con.array)
+        if aid is not None:
+            self._add_array_foreach(aid, con)
+            return
         elems = self._arrays.get(con.array.index)
         if elems is None:
             raise TranslateError(
@@ -730,6 +817,24 @@ class ProblemTranslator:
         for i in range(len(elems)):
             for item in con.body:
                 self.add_constraint(self._foreach_rewrite(item, con.index_var, i))
+
+    def _add_array_foreach(self, aid: int, con) -> None:
+        """``foreach (l[i]) { body }`` over a list: the solver's own foreach,
+        the body held once per element of the list's length at solve time;
+        ``i`` reads the loop index and ``l[i]`` the element."""
+        if not con.index_var:
+            raise TranslateError("foreach constraint has no index variable")
+        level = self._level
+        self._level += 1
+        self._loop_vars[con.index_var] = level
+        self._sink.foreach_begin(aid, level)
+        try:
+            for item in con.body:
+                self.add_constraint(item)
+        finally:
+            self._sink.foreach_end()
+            del self._loop_vars[con.index_var]
+            self._level -= 1
 
     def _foreach_rewrite(self, node, idx_name: str, idx_val: int):
         """Copy a constraint/expr subtree, resolving one foreach iteration.
@@ -808,15 +913,18 @@ class ProblemTranslator:
 
         Lowered to dv-solve's ``add_soft_constraint``, which gates the constraint
         behind a pinned assumption var and relaxes it (drops the whole soft) when it
-        conflicts with the hard constraint system -- never violating a hard one. A
+        conflicts with the hard constraint system or a higher-ranked soft -- never
+        violating a hard one. A
         soft is *honoured* when satisfiable for simple ``field <op> const`` forms;
         richer bodies (ranges, disjunctions) are safely dropped on conflict but may
         be ignored when satisfiable (a missed bias, never an unsound result). Both
         the oracle and the native engine solve the identical lowered blob, so the
         relaxation decision is deterministic and identical on both sides.
         """
-        priority = self._soft_priority
-        self._soft_priority += 1
+        priority = self._soft_priority.get(id(con))
+        if priority is None:
+            raise TranslateError(
+                "a soft constraint under a condition or foreach is not supported")
         self._sink.add_soft_constraint(self._expr(con.expr), priority)
 
     def _add_dist(self, con) -> None:
@@ -830,11 +938,11 @@ class ProblemTranslator:
             w = 1 if dw.weight is None else _const_int(dw.weight)
             if w is None:
                 raise TranslateError("dist weight must be a constant")
-            # DistWeight.per_value selects `:/` (split across the range) vs `:=` (each
-            # value); passed through to the native DistEntry (affects the weighting
-            # distribution only, not the value set).
+            # DistWeight.per_value is True for `:/` (weight split across the range);
+            # the native DistEntry.is_per_value is 1 for `:=` (weight on each value),
+            # so it is the inverse. No operator written (weight 1) is `:=`.
             entries.append({"lo": lo, "hi": hi, "weight": w,
-                            "is_per_value": bool(dw.per_value)})
+                            "is_per_value": not dw.per_value})
         if not entries:
             raise TranslateError("dist constraint has no weighted entries")
         self._sink.add_dist(vid, entries)
@@ -945,6 +1053,19 @@ class ProblemTranslator:
             for v in e.values:
                 out += self._consequent_clauses(v)
             return out
+        disj = self._disjuncts(e)
+        if len(disj) > 1:
+            # `x in [0, 1] || y == 0` (LRM Ex 170): distribute the OR over each
+            # disjunct's clauses, (x>=0 || y==0) && (x<=1 || y==0), so every
+            # clause stays a flat OR of comparisons.
+            out = [[]]
+            for d in disj:
+                out = [c + lits for c in out for lits in self._consequent_clauses(d)]
+                if len(out) > _MAX_CNF_CLAUSES:
+                    raise TranslateError(
+                        "a disjunction of conjunctions expands to more than %d "
+                        "clauses" % _MAX_CNF_CLAUSES)
+            return out
         if isinstance(e, E.ExprIn):
             rngs = self._ranges(e.container)
             x = self._expr(e.value)
@@ -1027,4 +1148,5 @@ def translate(problem: SC.ScSolveProblem, sink) -> Dict[int, int]:
 
 def writeback_slots(problem: SC.ScSolveProblem) -> Dict[int, int]:
     """The way back from a solution: object field slot -> solver var_id."""
-    return {slot_of(v): v.var_id for v in problem.vars}
+    return {slot_of(v): v.var_id for v in problem.vars
+            if not getattr(v, "input", False)}

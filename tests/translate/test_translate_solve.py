@@ -310,6 +310,40 @@ def test_implies_is_conditional():
     assert max(xs) >= 10                # not clamped -> the implication is conditional
 
 
+def test_implies_or_with_range_consequent():
+    # mode==1 -> (x in [50..55] || y == 0)  (LRM Ex 170): the OR distributes
+    # over the range's two clauses. y >= 1 forces the range.
+    cons = E.ExprBool(op=E.BoolOp.Or, values=[_IN(1, 50, 55), _EQ(2, 0)])
+    p = _problem_c([V(0, 8), V(1, 8), V(2, 8)],
+                   CE(_EQ(0, 1)), CE(_GT(2, 0)),
+                   C.ConstraintImplies(antecedent=_EQ(0, 1), body=[CE(cons)]))
+    for seed in (1, 2, 5, 9, 17):
+        vals, _ = _solve(p, seed=seed)
+        assert 50 <= vals[1] <= 55
+    # With y free, some seed takes y == 0 and leaves x outside the range.
+    p = _problem_c([V(0, 8), V(1, 8), V(2, 8)],
+                   CE(_EQ(0, 1)),
+                   C.ConstraintImplies(antecedent=_EQ(0, 1), body=[CE(cons)]))
+    for seed in range(1, 30):
+        vals, _ = _solve(p, seed=seed)
+        assert 50 <= vals[1] <= 55 or vals[2] == 0
+
+
+def test_membership_in_a_set_of_expressions():
+    # f1 in {f0 - 1, f0, f0 + 1} (LRM Ex 170): an ExprList of expressions.
+    from zuspec.ir.core.expr_phase2 import ExprList
+    s = ExprList(elts=[BIN(FIELD(0), E.BinOp.Sub, K(1)), FIELD(0),
+                       BIN(FIELD(0), E.BinOp.Add, K(1))])
+    p = _problem([V(0, 8), V(1, 8)], CE(_EQ(0, 20)).expr,
+                 E.ExprIn(value=FIELD(1), container=s))
+    seen = set()
+    for seed in range(1, 30):
+        vals, _ = _solve(p, seed=seed)
+        assert vals[0] == 20 and vals[1] in (19, 20, 21)
+        seen.add(vals[1])
+    assert len(seen) > 1
+
+
 def test_implies_range_consequent():
     # mode==1 -> x in [50..55]  (range splits into two clauses).
     p = _problem_c([V(0, 8), V(1, 8)],
@@ -734,3 +768,14 @@ def test_neq_in_an_implication_consequent():
                                   CE(BIN(FIELD(0), E.BinOp.Lt, K(11)))]))
     vals, _ = _solve(p)
     assert vals[0] == 10 and vals[1] == 3
+
+
+def test_dist_operators_divide_or_repeat_the_weight():
+    # f0 dist { [0..9] :/ 10, 10 := 10 }: the range shares 10, so about half
+    # the samples are 10. Read `:/` as `:=` and the range weighs 100 (10 is ~1/11).
+    p = _problem_c([V(0)],
+                   C.ConstraintDist(target=FIELD(0), weights=[
+                       _dw(0, 9, 10, per_value=True), _dw(10, None, 10)]))
+    vals = [_solve(p, seed=s)[0][0] for s in range(1, 81)]
+    assert all(0 <= v <= 10 for v in vals)
+    assert 25 <= sum(1 for v in vals if v == 10) <= 55
