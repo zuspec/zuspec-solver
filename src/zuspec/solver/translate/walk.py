@@ -48,7 +48,11 @@ softs the lower ``rank`` (on a tie, the earlier one) is dropped first.
 ``ConstraintForeach`` (``foreach (arr[i]) { body }``) is unrolled over the rand
 array's elements -- each element is its own solver var (the problem's ``arrays``
 map records base slot -> element slots), and every ``arr[<const>]`` subscript
-resolves to that element's field. ``ConstraintUnique`` (``unique { a, b, c }``)
+resolves to that element's field. A subscript of an *integer* (a rand var, or
+an element of a rand array or list) is a bit or part select (LRM 8.6.1),
+lowered to the solver's ``expr_extract``: ``x[hi:lo]`` is ``hi-lo+1`` bits,
+unsigned, its bounds constant; ``x[i]`` one bit, by a constant or a run-time
+index (a shift truncated to one bit). ``ConstraintUnique`` (``unique { a, b, c }``)
 lowers to the native ``add_all_different`` when the items are distinct vars that
 fit the propagator's 16-var watch limit, else to pairwise ``!=``.
 ``ConstraintSolveBefore`` (``solve a before b``) is accepted and dropped: it is a
@@ -187,6 +191,17 @@ _MIRROR = {E.BinOp.Lt: E.BinOp.Gt, E.BinOp.Gt: E.BinOp.Lt,
            E.BinOp.Eq: E.BinOp.Eq, E.BinOp.NotEq: E.BinOp.NotEq}
 
 
+def _loc(e):
+    """The source location of *e*, or of the nearest node under it that has
+    one (a synthesized node may carry none)."""
+    while e is not None:
+        loc = getattr(e, "loc", None)
+        if loc is not None:
+            return loc
+        e = getattr(e, "value", None)
+    return None
+
+
 def _const_int(e):
     """The integer value of an ``ExprConstant`` node, else ``None``."""
     if isinstance(e, E.ExprConstant) and isinstance(e.value, (int, bool)):
@@ -294,14 +309,20 @@ class ProblemTranslator:
         # input scalars as state vars. A `rand list`'s elements are solved
         # (F6.10e); its length is still the list's own.
         self._slot_to_array = {}
+        # array id -> its elements' (width, signed): what a select of one reads.
+        self._array_type = {}
         for a in getattr(problem, "input_arrays", None) or []:
             self._sink.add_array(a.array_id, a.width or 32, bool(a.signed),
                                  _VAR_RAND if getattr(a, "rand", False) else _VAR_STATE)
             self._slot_to_array[a.slot] = a.array_id
+            self._array_type[a.array_id] = (a.width or 32, bool(a.signed))
         if self._slot_to_array:
             for v in problem.vars:
                 if getattr(v, "input", False):
                     self._sink.set_var_kind(v.var_id, _VAR_STATE)
+        # The location of the constraint item being lowered: where a refusal
+        # points when the expression it refuses carries none.
+        self._con_loc = None
         # The next free loop level of a reduction (`x in l`) or foreach.
         self._level = 0
         # A foreach index over an array -> its loop level.
@@ -390,11 +411,17 @@ class ProblemTranslator:
         if isinstance(e, E.ExprRefLocal) and e.name in self._loop_vars:
             return sp.expr_loop_index(self._loop_vars[e.name])
         if isinstance(e, E.ExprSubscript):
+            if isinstance(e.slice, E.ExprSlice):
+                return self._part_select(e)
             aid = self._array_of(e.value)
             if aid is not None:
                 # `l[i]` of a list: the element at that index, read or solved.
                 return sp.expr_elem(aid, self._expr(e.slice))
-            # A constant-index array access -> the element's own solver var.
+            if self._is_rand_array(e.value):
+                # A constant-index array access -> the element's own solver var.
+                return self._expr(self._resolve_subscript(e.value, e.slice))
+            if self._int_type(e.value) is not None:
+                return self._bit_select(e)
             return self._expr(self._resolve_subscript(e.value, e.slice))
         if isinstance(e, (E.ExprIfExp, _IfExpP2)):
             # A conditional VALUE (`c ? a : b`). The solver bounds it by both
@@ -413,6 +440,89 @@ class ProblemTranslator:
                 "a constraint reading a component attribute (comp.%s) is not "
                 "supported yet" % e.attr)
         raise TranslateError("unsupported constraint expression %s" % type(e).__name__)
+
+    # -- bit and part selects (LRM 8.6.1) ---------------------------------- #
+    #
+    # `x[3]` and `x[31:28]` reach the IR as an ExprSubscript, the node an array
+    # index uses too. Which one it is depends on the type of what is
+    # subscripted: a subscript of a rand array or list is an element, of an
+    # integer a select of its bits. A part select is unsigned and `hi-lo+1`
+    # bits wide, a bit select one bit (Table 21); dv-solve's EXPR_EXTRACT is
+    # exactly that, so a select with constant bounds is one extract.
+
+    def _is_rand_array(self, e: E.Expr) -> bool:
+        return isinstance(e, E.ExprRefField) and e.index in self._arrays
+
+    def _int_type(self, e: E.Expr):
+        """``(width, signed)`` of the integer *e*, when *e* is one this walk
+        can type -- a rand var, an element of a rand array or list, or a
+        choice among such (``arr[i]`` by a run-time index) -- else None."""
+        if isinstance(e, E.ExprRefField):
+            if e.index in self._arrays or e.index in self._slot_to_array:
+                return None
+            vid = self._slot_to_vid.get(e.index)
+            if vid is None:
+                return None
+            v = self._var_by_id[vid]
+            return (v.width if v.width and v.width > 0 else 32, bool(v.signed))
+        if isinstance(e, E.ExprSubscript) and not isinstance(e.slice, E.ExprSlice):
+            aid = self._array_of(e.value)
+            if aid is not None:
+                return self._array_type.get(aid)
+            if self._is_rand_array(e.value):
+                k = _eval_const_int(e.slice)
+                elems = self._arrays[e.value.index]
+                if k is not None and 0 <= k < len(elems):
+                    return self._int_type(
+                        E.ExprRefField(base=e.value.base, index=elems[k]))
+            return None
+        if isinstance(e, (E.ExprIfExp, _IfExpP2)):
+            a, b = self._int_type(e.body), self._int_type(e.orelse)
+            if a is not None and a == b:
+                return a
+        return None
+
+    def _where(self, e: E.Expr):
+        return _loc(e) or self._con_loc
+
+    def _select_base(self, e: E.ExprSubscript, what: str):
+        t = self._int_type(e.value)
+        if t is None:
+            raise TranslateError(
+                "a %s of %s in a constraint is not supported (want a rand "
+                "integer field or an element of a rand array)"
+                % (what, type(e.value).__name__), loc=self._where(e))
+        return t
+
+    def _part_select(self, e: E.ExprSubscript) -> int:
+        """``x[hi:lo]``: bits ``hi`` down to ``lo`` of ``x``, unsigned."""
+        width, _ = self._select_base(e, "part select")
+        hi, lo = _eval_const_int(e.slice.upper), _eval_const_int(e.slice.lower)
+        if hi is None or lo is None:
+            raise TranslateError(
+                "a part select's bounds must be constant expressions "
+                "(LRM 8.6.1)", loc=self._where(e))
+        if lo < 0 or hi < lo or hi >= width:
+            raise TranslateError(
+                "part select [%d:%d] is outside a %d-bit value" % (hi, lo, width),
+                loc=self._where(e))
+        return self._sink.expr_extract(self._expr(e.value), hi, lo)
+
+    def _bit_select(self, e: E.ExprSubscript) -> int:
+        """``x[i]``: bit ``i`` of ``x``, a 1-bit unsigned value. A run-time
+        index shifts the bit down and truncates to one bit."""
+        width, _ = self._select_base(e, "bit select")
+        k = _eval_const_int(e.slice)
+        v = self._expr(e.value)
+        if k is not None:
+            if not 0 <= k < width:
+                raise TranslateError(
+                    "bit select [%d] is outside a %d-bit value" % (k, width),
+                    loc=self._where(e))
+            return self._sink.expr_extract(v, k, k)
+        shifted = self._sink.expr_binary(_BINOP[E.BinOp.RShift], v,
+                                         self._expr(e.slice))
+        return self._sink.expr_cast(shifted, 1, False)
 
     def _cast(self, e: E.ExprCast) -> int:
         """`(T)x` (7.12): the solver's cast, whose sizing is the LRM's
@@ -727,6 +837,14 @@ class ProblemTranslator:
 
     def add_constraint(self, con) -> None:
         """Lower one structured constraint item into the problem."""
+        outer = self._con_loc
+        self._con_loc = getattr(con, "loc", None) or outer
+        try:
+            self._add_constraint(con)
+        finally:
+            self._con_loc = outer
+
+    def _add_constraint(self, con) -> None:
         if isinstance(con, C.ConstraintExpr):
             self.add(con.expr)
         elif isinstance(con, C.ConstraintImplies):
@@ -786,6 +904,8 @@ class ProblemTranslator:
         """The solver var_id an item refers to (field or constant-index subscript),
         else ``None`` for anything that is not a plain variable reference."""
         if isinstance(e, E.ExprSubscript):
+            if not self._is_rand_array(e.value) or isinstance(e.slice, E.ExprSlice):
+                return None    # a bit or part select, or a list element
             e = self._resolve_subscript(e.value, e.slice)
         if isinstance(e, E.ExprRefField):
             return self._slot_to_vid.get(e.index)
@@ -849,7 +969,11 @@ class ProblemTranslator:
         if isinstance(node, E.ExprSubscript):
             value = self._foreach_rewrite(node.value, idx_name, idx_val)
             sl = self._foreach_rewrite(node.slice, idx_name, idx_val)
-            return self._resolve_subscript(value, sl)
+            if self._is_rand_array(value) and not isinstance(sl, E.ExprSlice):
+                return self._resolve_subscript(value, sl)
+            # A bit or part select of an element (`arr[i][3:0]`), or a list's
+            # element: left for _expr, which tells them apart by type.
+            return _dc.replace(node, value=value, slice=sl)
         if _dc.is_dataclass(node) and not isinstance(node, type):
             repl = {}
             for f in _dc.fields(node):
