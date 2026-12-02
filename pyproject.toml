@@ -14,10 +14,12 @@ authors = [
 ]
 
 dependencies = [
-    # ScSolveProblem and the constraint/expression IR the walk reads.
-    "zuspec-ir-core>=0.2.0",
-    # build_solve_blob fills dv-solve's growable builder.
-    "dv-solve>=0.2.3",
+    # ScSolveProblem and the constraint/expression IR the walk reads;
+    # 0.4.0: solve arrays, soft and dist statements.
+    "zuspec-ir-core>=0.4.0",
+    # build_solve_blob fills dv-solve's growable builder; 0.6.2: its array
+    # methods (add_array, expr_elem, expr_reduce, foreach_begin, ...).
+    "dv-solve>=0.6.2",
 ]
 
 [project.optional-dependencies]
