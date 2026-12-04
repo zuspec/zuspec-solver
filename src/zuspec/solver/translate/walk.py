@@ -550,6 +550,16 @@ class ProblemTranslator:
             return self._expr(E.ExprConstant(value=lhs.value ** rhs.value,
                                              width=lhs.width,
                                              signed=lhs.signed))
+        if op is E.BinOp.Exp:
+            # `x ** k` (8.5.1) with a constant k: x * x * ... * x, k times
+            if (not isinstance(rhs, E.ExprConstant) or not isinstance(rhs.value, int)
+                    or not 0 <= rhs.value <= 64):
+                raise TranslateError(
+                    "`**` in a constraint needs a constant exponent from 0 to 64")
+            if rhs.value == 0:
+                return sp.expr_const(1)
+            base = self._expr(lhs)
+            return self._fold(_BINOP[E.BinOp.Mult], [base] * rhs.value)
         if op not in _BINOP:
             raise TranslateError("unsupported binary op %s" % op.name)
         return sp.expr_binary(_BINOP[op], self._expr(lhs), self._expr(rhs))
@@ -841,12 +851,24 @@ class ProblemTranslator:
         self._con_loc = getattr(con, "loc", None) or outer
         try:
             self._add_constraint(con)
+        except TranslateError as e:
+            # a refusal deep in an expression is reported at its constraint
+            if e.loc is None:
+                e.loc = self._con_loc
+            raise
         finally:
             self._con_loc = outer
 
     def _add_constraint(self, con) -> None:
         if isinstance(con, C.ConstraintExpr):
             self.add(con.expr)
+            # LRM 13.4.2: a constraint on a list element that does not exist is
+            # an error, not an element that reads 0. An unconditional `l[k]`
+            # holds only while `l.size() > k`; the solve fails without it.
+            sp = self._sink
+            for aid, k in self._list_elems(con.expr, []):
+                sp.add_constraint(sp.expr_binary(
+                    _BIN_GT, sp.expr_array_size(aid), sp.expr_const(k)))
         elif isinstance(con, C.ConstraintImplies):
             self._imply(self._neg_literals(con.antecedent), con.body)
         elif isinstance(con, C.ConstraintIfElse):
@@ -869,6 +891,30 @@ class ProblemTranslator:
         else:
             raise TranslateError(
                 "unsupported constraint form %s" % type(con).__name__)
+
+    def _list_elems(self, e, out: list) -> list:
+        """``(array id, k)`` of each list element ``l[k]`` (a constant k) that
+        *e* reads unconditionally: not under ``||`` or ``?:``."""
+        if isinstance(e, E.ExprSubscript) and not isinstance(e.slice, E.ExprSlice):
+            aid = self._array_of(e.value)
+            k = _eval_const_int(e.slice) if aid is not None else None
+            if k is not None and (aid, k) not in out:
+                out.append((aid, k))
+            return out
+        if _is_or(e) or isinstance(e, (E.ExprIfExp, _IfExpP2)):
+            return out
+        if isinstance(e, E.ExprBin):
+            self._list_elems(e.lhs, out)
+            self._list_elems(e.rhs, out)
+        elif isinstance(e, E.ExprBool) and e.op is E.BoolOp.And:
+            for v in e.values:
+                self._list_elems(v, out)
+        elif isinstance(e, E.ExprCompare):
+            for v in [e.left] + list(e.comparators):
+                self._list_elems(v, out)
+        elif isinstance(e, E.ExprUnary):
+            self._list_elems(e.operand, out)
+        return out
 
     # dv-solve's AllDifferent propagator watches at most this many vars.
     _MAX_ALLDIFF = 16

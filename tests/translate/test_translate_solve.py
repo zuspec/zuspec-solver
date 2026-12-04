@@ -672,9 +672,11 @@ def test_unknown_field_slot_rejected():
         build_solve_blob(_problem([V(0)], BIN(FIELD(3), E.BinOp.Eq, K(1))))
 
 
-def test_unsupported_binop_rejected():
+def test_power_with_a_rand_exponent_rejected():
+    # `x ** k` expands to products only for a constant k (plan 2g)
+    build_solve_blob(_problem([V(0)], BIN(FIELD(0), E.BinOp.Exp, K(2))))
     with pytest.raises(TranslateError):
-        build_solve_blob(_problem([V(0)], BIN(FIELD(0), E.BinOp.Exp, K(2))))
+        build_solve_blob(_problem([V(0)], BIN(K(2), E.BinOp.Exp, FIELD(0))))
 
 
 # --- not-equal ------------------------------------------------------------- #
